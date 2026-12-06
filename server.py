@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlparse
 
@@ -20,6 +21,7 @@ RES_DIR = getattr(sys, "_MEIPASS", APP_DIR)
 DATA_DIR = os.path.join(APP_DIR, "data")
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 INT_MAX = 2147483647
+MAX_MONEY = 999999999  # the game shows a negative number once money passes 2,147,483,647
 DEFAULT_HUB = "https://hitman-absolution-contracts-hub.www-dadmehr47.workers.dev"
 OLD_HUBS = {"https://hitman-absolution-contracts-hub.onrender.com"}
 
@@ -27,7 +29,7 @@ DEFAULT_CONFIG = {
     "host": "127.0.0.1",
     "port": 40147,
     "unlimited_money": False,
-    "unlimited_amount": INT_MAX,
+    "unlimited_amount": MAX_MONEY,
     "start_money": 0,
     "reward_multiplier": 1.0,
     "share_online": False,
@@ -44,6 +46,7 @@ def load_config():
         pass
     if not cfg.get("hub_url") or cfg["hub_url"] in OLD_HUBS:
         cfg["hub_url"] = DEFAULT_HUB
+    cfg["unlimited_amount"] = min(int(cfg.get("unlimited_amount", MAX_MONEY)), MAX_MONEY)
     return cfg
 
 
@@ -104,6 +107,20 @@ def http_json(method, url, payload=None, timeout=70):
         return None
 
 
+def http_status(method, url, payload=None, timeout=30):
+    """HTTP status code of a request (None if the server could not be reached)."""
+    try:
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "Content-Type": "application/json", "User-Agent": "HM5ContractsClient/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:
+        return None
+
+
 class Store:
     """Contracts, players and scores, kept in small JSON files."""
 
@@ -141,6 +158,26 @@ class Store:
         self._save("scores.json", self.scores)
         self._save("sync.json", self.sync_state)
 
+    def note_me(self, uid):
+        """Remember which Steam ID is the local player (used by the leaderboard window)."""
+        if uid and uid.isdigit() and self.sync_state.get("me") != uid:
+            self.sync_state["me"] = uid
+
+    def queue_score(self, cid, uid, name, score):
+        pend = self.sync_state.setdefault("scores_pending", [])
+        for p in pend:
+            if p["contract_id"] == cid and p["user_id"] == uid:
+                p["score"], p["user_name"] = max(p["score"], score), name
+                return
+        pend.append({"contract_id": cid, "user_id": uid, "user_name": name, "score": score})
+        if len(pend) > 500:
+            del pend[0]
+
+    def queue_all_scores(self):
+        for cid, board in self.scores.items():
+            for u2, sc in board.items():
+                self.queue_score(cid, u2, self.users.get(u2, {}).get("name", u2), sc)
+
     # ---- sharing with the online hub -----------------------------------
     def kick_sync(self):
         if self.cfg.get("share_online"):
@@ -171,8 +208,12 @@ class Store:
                 for c in self.contracts:
                     c["_synced"] = False
                 self.sync_state["hub_id"] = r["hub_id"]
+                self.queue_all_scores()
                 if since:
                     since = 0
+            if not self.sync_state.get("scores_v2"):  # one time: share scores saved by older versions
+                self.sync_state["scores_v2"] = True
+                self.queue_all_scores()
         if since == 0 and r.get("contracts") is not None and self.sync_state.get("last_pull", 0):
             r = http_json("GET", "%s/contracts?since=0" % base) or r
         new = 0
@@ -200,6 +241,19 @@ class Store:
                     c = self.find(cid)
                     if c:
                         c["_synced"] = True
+        with self.lock:
+            todo = list(self.sync_state.get("scores_pending", []))
+        done = []
+        for p in todo[:100]:
+            status = http_status("POST", base + "/scores", p)
+            if status in (200, 400):  # sent, or refused for good
+                done.append(p)
+            elif status == 429:
+                break
+        if done:
+            with self.lock:
+                self.sync_state["scores_pending"] = [
+                    p for p in self.sync_state.get("scores_pending", []) if p not in done]
         with self.lock:
             self.sync_state["last_pull"] = r.get("now", self.sync_state.get("last_pull", 0))
             self.save_all()
@@ -255,8 +309,8 @@ class Store:
 
     def wallet(self, uid):
         if self.cfg["unlimited_money"]:
-            return min(int(self.cfg["unlimited_amount"]), INT_MAX)
-        return int(self.user(uid)["wallet"])
+            return min(int(self.cfg["unlimited_amount"]), MAX_MONEY)
+        return min(int(self.user(uid)["wallet"]), MAX_MONEY)
 
     def find(self, cid):
         for c in self.contracts:
@@ -363,6 +417,9 @@ class Handler(BaseHTTPRequestHandler):
         s, cfg = self.store, self.cfg
         uid = q.get("userid", "")
         e = ep.lower()
+        if e in ("updateuserinfo", "getuserwallet", "getuseroverviewdata", "putscore",
+                 "uploadcontract", "markcontractasplayed"):
+            s.note_me(uid)
 
         if e == "os_getstatus":
             return dumps({"d": {"ClientIP": self.client_address[0]}})
@@ -387,6 +444,8 @@ class Handler(BaseHTTPRequestHandler):
             u = s.user(uid)
             if q.get("displayname"):
                 u["name"] = q["displayname"]
+            if q.get("friends"):
+                u["friends"] = [f for f in q["friends"].split(";") if f.isdigit()][:2000]
             s.save_all()
             return ""
         if e.startswith("updateuserprofile") or e == "addmetrics" or e == "queueremovecontract":
@@ -502,9 +561,11 @@ class Handler(BaseHTTPRequestHandler):
             c["HighestScoringFriendName"] = s.user(uid)["name"]
         reward = int(max(score, 0) * float(cfg["reward_multiplier"]))
         u = s.user(uid)
-        u["wallet"] = min(int(u["wallet"]) + reward, INT_MAX)
+        u["wallet"] = min(int(u["wallet"]) + reward, MAX_MONEY)
+        s.queue_score(cid, uid, u["name"], score)
         s.save_all()
         self.log("Score %d -> reward $%d" % (score, reward))
+        s.kick_sync()
         return dumps({"d": {"Key": str(score - best)}})
 
 
