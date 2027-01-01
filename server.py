@@ -406,6 +406,13 @@ class Handler(BaseHTTPRequestHandler):
             body = ""
         if ep.lower() == "searchforcontracts2":
             self.log("Browsing contracts")
+        if ep.lower() not in ("getnewmessagecount", "getmessages", "getuserwallet", "os_getstatus",
+                              "$os_metadata", "getuseroverviewdata") and not ep.lower().startswith("updateuserprofile"):
+            try:  # short request log, helps to find problems
+                with open(os.path.join(DATA_DIR, "requests.log"), "a", encoding="utf-8") as f:
+                    f.write("%s %s -> %r\n" % (time.strftime("%H:%M:%S"), self.path[:200], str(body)[:80]))
+            except OSError:
+                pass
         self._send(body)
 
     def _home(self):
@@ -450,6 +457,18 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         if e.startswith("updateuserprofile") or e == "addmetrics" or e == "queueremovecontract":
             return ""
+
+        if e == "executewallettransaction":
+            # The game spends money (weapon buy/upgrade). Take it from the wallet.
+            try:
+                amt = int(q.get("amount", "0"))
+            except ValueError:
+                amt = 0
+            if not cfg["unlimited_money"]:
+                u = s.user(uid)
+                u["wallet"] = max(0, min(int(u["wallet"]) - amt, MAX_MONEY))
+                s.save_all()
+            return dumps({"d": {"Key": str(s.wallet(uid))}})
 
         if e == "getuseroverviewdata":
             u = s.user(uid)
